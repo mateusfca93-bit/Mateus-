@@ -1,1 +1,405 @@
+# Experimental compatibility build, based on the source revision in the uploaded archive.
+# No console keys, firmware, game files or shader binaries are sent to the runner.
+name: Peanuts Yo-kai Teste
+'on':
+  workflow_dispatch:
 
+permissions:
+  contents: read
+
+concurrency:
+  group: yokai-test-apk
+  cancel-in-progress: false
+
+jobs:
+  android:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    env:
+      PYTHONDONTWRITEBYTECODE: '1'
+    defaults:
+      run:
+        shell: bash
+        working-directory: source
+
+    steps:
+      - name: Checkout exact upstream revision
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: igawa6/peanuts-native
+          ref: '075173975b2d06fda1cf72c465c8d3d70d5a3538'
+          path: source
+          persist-credentials: false
+
+      - name: Install HBH1 reader and game profile
+        run: |
+          test "$(git rev-parse HEAD)" = "075173975b2d06fda1cf72c465c8d3d70d5a3538"
+          echo "1d72a1f530788ca1778ff0ba8d7bd4047be4c2f4d5e786189ad89dec0ac0e170  packer/shader_split.py" | sha256sum --check -
+          cat > "$RUNNER_TEMP/hbh1-reader.patch" <<'HBH1_PATCH'
+          --- a/packer/shader_split.py
+          +++ b/packer/shader_split.py
+          @@ -4028,9 +4028,33 @@
+                       # each counted by what it takes up in its archive, and left[1], what its Yaz0 members expand to. Counting a Yaz0 member by what it expands to in the first budget paid twice
+                       # for the same bytes, once for the member and once for its members (GitHub issue #640: Mario Kart 8 Deluxe's UI/<lang>/race.sarc, 204 KB, holds one layout archive
+                       # that expands 9 times, which then added up to 18 times the file)
+          +# HBH1/NXGL support adapted from nxnative (MIT; copyright 2026 nxnative contributors).
+          +# See LICENSE.nxnative accompanying this patch.
+          +def hbh1_shader(d, label):
+          +    """A Level-5 stage in an HBH1 file. The NXGL block's offsets are relative to its own header."""
+          +    where = f'{label} HBH1'
+          +    start, size = field(d, '<2I', 0x24, where)
+          +    if start < 0x40 or size < 0x20 or start + size > len(d):
+          +        red(f'{where}: invalid NXGL block range')
+          +    magic, version, code_at, code_size, ctl_at, ctl_size = field(d, '<4s5I', start, where)
+          +    if magic != b'NXGL' or version != 1:
+          +        red(f'{where}: expected NXGL version 1')
+          +    if not (code_size and ctl_size >= 0x760 and code_at >= 0x20 and code_at + code_size <= ctl_at <= size - ctl_size):
+          +        red(f'{where}: invalid NXGL code or control range')
+          +    code = d[start + code_at:start + code_at + code_size]
+          +    ctl = d[start + ctl_at:start + ctl_at + ctl_size]
+          +    stage = glslc_stage(ctl, code)
+          +    if not stage: red(f'{where}: unknown shader stage')
+          +    if stage != 'cs' and code_size < 0x80: red(f'{where}: truncated graphics code header')
+          +    why = check(where, stage, ctl, code)
+          +    if why: red(f'{where}: {why}')
+          +    return f'{label}#HBH1@{start:#x}', stage, ctl, code
+          +
+          +
+           def scan_blob(d, label, out, depth=0, left=None):
+               if depth > NEST: red(f'{label}: archives nested more than {NEST} deep')
+               had = len(out)   # the shaders found before this blob: bigant_shaders reads it only when no reader below found one in it (the standalone SLCT scan included)
+          +    if d[:4] == b'HBH1': out.append(hbh1_shader(d, label)); return
+               if d[:8] == b'NNDXDHSC': out.append(nndx_shader(d, label)); return   # PEANUTS(upstream-candidate): a Level-5 single-stage object
+               if d[:4] == b'SHN!': out.extend(shn_shaders(d, label)); return
+               if d[:8] == SUMO_MUX:
+          @@ -4117,7 +4141,7 @@
+               return cover
+           
+           # PEANUTS: Diablo III records contain one stage each; Big Ant's blob pairs its vertex and pixel shaders only per draw (AO Tennis 2: 178 vertex, 1,815 pixel, no pair table).
+          -SINGLE_STAGE = ('#GLSLC@', '#VIPER', '#UE', '#MTSPK@', '#MGFX@', '#NLG', '#PGSO', '#NNDX', '#RAW@', '#TFXO@', '#NEEDLE@', '#SNOWDROP@', '#PHYRE@', '#SUMO@', '#NVNSH@', '#D3@', '#BIGANT@') + shader_readers.SINGLE_STAGE   # sources whose every shader is a program of one stage: GLSLC outputs, Unreal's shader records, MT Framework's shader package (BNSH variations, Unity programs, MSHD and SDF pair theirs);
+          +SINGLE_STAGE = ('#GLSLC@', '#VIPER', '#UE', '#MTSPK@', '#MGFX@', '#NLG', '#PGSO', '#HBH1@', '#NNDX', '#RAW@', '#TFXO@', '#NEEDLE@', '#SNOWDROP@', '#PHYRE@', '#SUMO@', '#NVNSH@', '#D3@', '#BIGANT@') + shader_readers.SINGLE_STAGE   # sources whose every shader is a program of one stage: GLSLC outputs, Unreal's shader records, MT Framework's shader package (BNSH variations, Unity programs, MSHD and SDF pair theirs);
+           # Unreal Engine 3's shader caches (ue3_shaders, '#UE3@'); MonoGame's effects, whose passes may name no vertex shader and keep the one bound (Celeste: 10 of its 13 effects draw through SpriteBatch's vertex shader, which is in main); Next Level Games'
+           # archives (Luigi's Mansion 3 makes 5,317 programs of one stage each at boot); PlatinumGames' shader objects (Bayonetta 3: one stage each, pg_shader); control sections loose in main
+           # (Advance Wars 1+2: Re-Boot Camp's Bink shaders, raw_shaders), which no file pairs; YEBIS's effect file (tfxo_shaders); and Sumo's Ninty_NX descriptors and NVNsh records, one stage
+          @@ -4692,7 +4716,7 @@
+                   try: pairs = unity_shaders(d, '/' + rel, found, trees if not TREES else dict(TREES))
+                   except unityfs.NoTree: return rel, {}, set(), 'defer'
+                   return rel, uniq_keys(found), var_pairs(found) | {(a, b, 'prog') for a, b in pairs}, trees
+          -    elif b'BNSH\0\0\0\0' not in d and b'BAHS' not in d and d[:4] != b'MSHD' and d[:4] != b'NDSR' and d[:4] != b'NARC' and d[:4] != b'NDVE' and not (d[:4] == b'SARC' and b'Yaz0' in d) and b'\x91\x68\x86\x19' not in d and MGFX not in d and NEEDLE not in d and d[:8] not in PACX4_ROOTS and d[:8] != SUMO_MUX and SUMO_NX not in d and NVNSH not in d and not (CTL_MAGIC in d and GFX_MAGIC in d): return rel, {}, set(), {}   # a SARC may hold Yaz0 members, a NARC packed ones (cra.undo). PEANUTS(upstream-candidate): loose control sections with code areas (Big Ant's shader blob, bigant_shaders)
+          +    elif d[:4] != b'HBH1' and b'BNSH\0\0\0\0' not in d and b'BAHS' not in d and d[:4] != b'MSHD' and d[:4] != b'NDSR' and d[:4] != b'NARC' and d[:4] != b'NDVE' and not (d[:4] == b'SARC' and b'Yaz0' in d) and b'\x91\x68\x86\x19' not in d and MGFX not in d and NEEDLE not in d and d[:8] not in PACX4_ROOTS and d[:8] != SUMO_MUX and SUMO_NX not in d and NVNSH not in d and not (CTL_MAGIC in d and GFX_MAGIC in d): return rel, {}, set(), {}   # a SARC may hold Yaz0 members, a NARC packed ones (cra.undo). PEANUTS(upstream-candidate): loose control sections with code areas (Big Ant's shader blob, bigant_shaders)
+               else:
+                   scan_blob(d, '/' + rel, found)
+                   # whole GLSLC outputs in a file no other reader takes (FINAL FANTASY TACTICS - The Ivalice Chronicles: its engine's technique files, resources_nx/…/shader/*.tec, 261 outputs beside
+          --- /dev/null
+          +++ b/packer/tests/test_split_hbh1.py
+          @@ -0,0 +1,140 @@
+          +"""Synthetic HBH1 shader containers; no game files or protected material."""
+          +import struct
+          +import os
+          +import sys
+          +import tempfile
+          +import unittest
+          +from pathlib import Path
+          +from unittest import mock
+          +
+          +REPO = Path(__file__).resolve().parents[2]
+          +sys.path.insert(0, str(REPO / 'packer'))
+          +previous = os.environ.get('DM_GAME')
+          +os.environ['DM_GAME'] = '0100000000010000'
+          +import shader_split as ss
+          +if previous is None:
+          +    del os.environ['DM_GAME']
+          +else:
+          +    os.environ['DM_GAME'] = previous
+          +
+          +
+          +def stage_data(sph_type):
+          +    code = bytearray(0x100)
+          +    ctl = bytearray(0x850)
+          +    ctl[:4] = ss.CTL_MAGIC
+          +    struct.pack_into('<I', ctl, 0x20, len(ctl))
+          +    struct.pack_into('<I', ctl, 0x704, len(code))
+          +    code[:4] = ss.GFX_MAGIC
+          +    struct.pack_into('<I', code, 0x30, sph_type)
+          +    if sph_type == 0x1462:
+          +        code[0x48] = 1
+          +    return bytes(ctl), bytes(code)
+          +
+          +
+          +def member(stage):
+          +    if stage == 'cs':
+          +        ctl, code = stage_data(0x0461)
+          +        ctl = bytearray(ctl)
+          +        struct.pack_into('<3I', ctl, 0x748, 32, 1, 1)
+          +        ctl, code = bytes(ctl), bytes(len(code))
+          +    else:
+          +        ctl, code = stage_data({'vs': 0x0461, 'ps': 0x1462, 'gs': 0x1061}[stage])
+          +    start, co = 0xa0, 0x20
+          +    so = co + len(code)
+          +    size = so + len(ctl) + 8
+          +    data = bytearray(start + size)
+          +    data[:4] = b'HBH1'
+          +    struct.pack_into('<2I', data, 0x24, start, size)
+          +    struct.pack_into('<4s5I', data, start, b'NXGL', 1, co, len(code), so, len(ctl))
+          +    data[start + co:start + so] = code
+          +    data[start + so:start + so + len(ctl)] = ctl
+          +    return bytes(data), ctl, code
+          +
+          +
+          +
+          +def utf_table(name, columns, rows):
+          +    # A minimal per-row CRI UTF table, created entirely from synthetic values.
+          +    strings = bytearray()
+          +    offsets = {}
+          +    def string(value):
+          +        if value not in offsets:
+          +            offsets[value] = len(strings)
+          +            strings.extend(value.encode('ascii') + b'\0')
+          +        return offsets[value]
+          +    name_at = string(name)
+          +    schema = b''.join(struct.pack('>BI', 0x50 | kind, string(col)) for col, kind in columns)
+          +    fmt = {4: '>I', 6: '>Q', 10: '>I'}
+          +    data = b''.join(struct.pack(fmt[kind], string(value) if kind == 10 else value)
+          +                    for row in rows for (_, kind), value in zip(columns, row))
+          +    rw = sum(struct.calcsize(fmt[kind]) for _, kind in columns)
+          +    ro = 24 + len(schema)
+          +    so = ro + len(data)
+          +    do = so + len(strings)
+          +    body = struct.pack('>HHIIIHHI', 0, ro, so, do, name_at, len(columns), rw, len(rows))
+          +    body += schema + data + strings
+          +    return b'@UTF' + struct.pack('>I', len(body)) + body
+          +
+          +
+          +def cpk_fixture(members):
+          +    toc, content = 0x800, 0x1000
+          +    hd = utf_table('CPK', [('TocOffset', 6), ('ContentOffset', 6)], [(toc, content)])
+          +    rows, data = [], bytearray()
+          +    for name, payload in members:
+          +        rows.append(('', name, len(payload), len(payload), content - toc + len(data)))
+          +        data.extend(payload)
+          +    tt = utf_table('TOC', [('DirName', 10), ('FileName', 10), ('FileSize', 4),
+          +                           ('ExtractSize', 4), ('FileOffset', 6)], rows)
+          +    def packet(tag, blob):
+          +        return tag + bytes(4) + struct.pack('<I', len(blob)) + bytes(4) + blob
+          +    return (packet(b'CPK ', hd).ljust(toc, b'\0') + packet(b'TOC ', tt)).ljust(content, b'\0') + data
+          +
+          +
+          +class Hbh1(unittest.TestCase):
+          +    def test_stages_loose_and_cpk_dispatch(self):
+          +        for stage in ('vs', 'ps', 'gs', 'cs'):
+          +            with self.subTest(stage=stage), tempfile.TemporaryDirectory() as t:
+          +                d, ctl, code = member(stage)
+          +                file = Path(t, 'shader')
+          +                file.write_bytes(d)
+          +                _, keys, _, _ = ss.scan_file_in((str(file), 'shader'))
+          +                self.assertEqual([v[:4] for v in keys.values()], [('/shader#HBH1@0xa0', stage, ctl, code)])
+          +                import cpk
+          +                found = []
+          +                with mock.patch.object(cpk, 'read', return_value=d):
+          +                    ss.cpk_shaders('test.cpk', 'test.cpk', [('shader',)], found)
+          +                self.assertEqual(found, [('/test.cpk/shader#HBH1@0xa0', stage, ctl, code)])
+          +
+          +
+          +    def test_real_cpk_file_roundtrip(self):
+          +        with tempfile.TemporaryDirectory() as t:
+          +            path = Path(t, 'sample.cpk')
+          +            shaders = [(stage, member(stage)) for stage in ('vs', 'ps', 'gs', 'cs')]
+          +            path.write_bytes(cpk_fixture([(stage + '.bin', triple[0])
+          +                                          for stage, triple in shaders] + [('other.bin', b'not a shader')]))
+          +            jobs, paths = ss.cpk_jobs([(str(path), 'sample.cpk')], parts=1)
+          +            self.assertEqual(paths, {str(path)})
+          +            self.assertTrue(jobs)
+          +            found = {}
+          +            for job in jobs:
+          +                _, keys, _, _ = ss.scan_file(job)
+          +                found.update(keys)
+          +            self.assertEqual({v[1] for v in found.values()}, {s for s, _ in shaders})
+          +            for stage, (_, ctl, code) in shaders:
+          +                self.assertIn(('/sample.cpk/' + stage + '.bin#HBH1@0xa0', stage, ctl, code),
+          +                              [v[:4] for v in found.values()])
+          +
+          +    def test_rejects_bad_headers_and_bounds(self):
+          +        d, _, _ = member('ps')
+          +        for offset, value in ((0x24, 0x3f), (0x28, len(d)), (0xa0, 0), (0xa4, 2),
+          +                              (0xa8, 0x18), (0xac, 0xffffffff), (0xb0, 0x100), (0xb4, 0x750)):
+          +            with self.subTest(offset=offset):
+          +                bad = bytearray(d)
+          +                struct.pack_into('<I', bad, offset, value)
+          +                with self.assertRaisesRegex(SystemExit, 'HBH1'):
+          +                    ss.scan_blob(bytes(bad), '/shader', [])
+          +        with self.assertRaisesRegex(SystemExit, 'HBH1'):
+          +            ss.scan_blob(d[:0xb0], '/shader', [])
+          +
+          +
+          +if __name__ == '__main__':
+          +    unittest.main()
+          HBH1_PATCH
+          git apply --check "$RUNNER_TEMP/hbh1-reader.patch"
+          git apply "$RUNNER_TEMP/hbh1-reader.patch"
+          mkdir -p games/010086C00AF7C000
+          cat > games/010086C00AF7C000/game.tsv <<'GAME_PROFILE'
+          # Yo-kai Watch 4 PuraPura 2.2.0 (v917504), Nintendo SDK 7.3.2, NVN.
+          
+          # ---- Identity ----
+          title_id	010086C00AF7C000
+          program_id	010086C00AF7C000
+          
+          # ---- App ----
+          name	Yo-kai Watch 4 PuraPura
+          ipa	YoKaiWatch4PuraPura.ipa
+          app_category	public.app-category.role-playing-games
+          
+          # ---- Versions ----
+          build	v917504	2.2.0	main=c7dab27f22acd2edfa334aeec30e5786	sdk=fcf93a41b08c5193a1410d262602dc62
+          package	v917504
+          shader_versions	v917504
+          
+          # ---- Files ----
+          modules	main sdk
+          romfs_marker	data/nx/shader/shader.cpk
+          zip_store	.awb:.cpk:.usm:.metallib
+          
+          # ---- Memory ----
+          # The NPDM declares no system resource. The game requests a 3.14 GiB heap.
+          mem_reserve	0x100000000
+          mem_alias	0x10000000
+          mem_stack	0x10000000
+          app_pool	0xCD500000
+          sys_resource	0x0
+          
+          # ---- Shaders ----
+          shader_groups	/data/=data
+          shader_note	Yo-kai Watch 4 PuraPura shaders
+          depth_mode	zero
+          
+          # ---- Frame rate ----
+          # The engine caches the native interval at startup for its wait and present.
+          fps_target	60
+          GAME_PROFILE
+          cat > packer/LICENSE.nxnative <<'MIT_NOTICE'
+          MIT License
+          
+          Copyright (c) 2026 nxnative contributors
+          
+          Permission is hereby granted, free of charge, to any person obtaining a copy
+          of this software and associated documentation files (the "Software"), to deal
+          in the Software without restriction, including without limitation the rights
+          to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+          copies of the Software, and to permit persons to whom the Software is
+          furnished to do so, subject to the following conditions:
+          
+          The above copyright notice and this permission notice shall be included in all
+          copies or substantial portions of the Software.
+          
+          THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+          IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+          FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+          AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+          LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+          OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+          SOFTWARE.
+          MIT_NOTICE
+          cp packer/LICENSE.nxnative games/010086C00AF7C000/LICENSE.nxnative
+
+      - name: Set up Python 3.14
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.14'
+
+      - name: Install Python dependencies
+        run: |
+          python3 -m pip install capstone==5.0.9 lz4==4.4.5 fonttools==4.67.0
+
+      - name: Validate synthetic HBH1 and CPK tests
+        run: |
+          PYTHONPATH=packer/tests python3 -m unittest test_split_hbh1 -v
+          python3 engine/peanuts/profile/gen_runtime_profile.py profile 010086C00AF7C000 "$RUNNER_TEMP/yokai.profile.bin"
+          python3 engine/peanuts/profile/gen_runtime_profile.py check-all
+          python3 packer/vk_android_build.py --digest
+
+      - name: Set up Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Set up .NET 10
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Install Linux and Android build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y zsh ninja-build cmake clang lld python3-pip
+          sdkmanager="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          set +o pipefail
+          yes | "$sdkmanager" --licenses >/dev/null
+          set -o pipefail
+          "$sdkmanager" "platforms;android-36" "build-tools;36.0.0" "ndk;28.2.13676358" "cmake;3.22.1"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/28.2.13676358" >> "$GITHUB_ENV"
+          printf 'sdk.dir=%s\n' "$ANDROID_HOME" > app/local.properties
+          cd crates
+          rustup show active-toolchain
+          rustup target add aarch64-linux-android
+          cargo --version
+          df -h
+
+      - name: Compile the native Android packer
+        run: |
+          zsh scripts/ondevice-stage.sh "$RUNNER_TEMP/peanuts-stage" all 2>&1 | tee "$RUNNER_TEMP/peanuts-stage.log"
+
+      - name: Build a separate test APK
+        run: |
+          cd app
+          ./gradlew --no-daemon --stacktrace apk \
+            -PnxApp=peanuts \
+            -PnxAppId=yokaitest \
+            "-PnxLabel=Peanuts Yo-kai Teste" \
+            -PnxGames=010086C00AF7C000 \
+            -PnxGenericHost=true \
+            -PnxKits=bundled \
+            -PnxModKits=false \
+            -PnxNextendo=false \
+            -PnxMinSdk=33 \
+            -PnxPackEngine=native \
+            "-PnxPackStage=$RUNNER_TEMP/peanuts-stage/stage" \
+            2>&1 | tee "$RUNNER_TEMP/peanuts-gradle.log"
+
+      - name: Check APK and separate application ID
+        run: |
+          apk="app/out/nxnative-android-peanuts.apk"
+          test -s "$apk"
+          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --verbose "$apk"
+          "$ANDROID_HOME/build-tools/36.0.0/aapt2" dump badging "$apk" | tee "$RUNNER_TEMP/apk-info.txt"
+          grep -F "package: name='dev.nxnative.android.yokaitest'" "$RUNNER_TEMP/apk-info.txt"
+          mkdir -p "$RUNNER_TEMP/artifact"
+          cp "$apk" "$RUNNER_TEMP/artifact/Peanuts_Yokai_Teste_v02.apk"
+          cp "$RUNNER_TEMP/apk-info.txt" "$RUNNER_TEMP/artifact/"
+          cp "$RUNNER_TEMP/hbh1-reader.patch" "$RUNNER_TEMP/artifact/"
+          cp packer/LICENSE.nxnative "$RUNNER_TEMP/artifact/"
+          cp games/010086C00AF7C000/game.tsv "$RUNNER_TEMP/artifact/"
+          (
+            cd "$RUNNER_TEMP/artifact"
+            sha256sum Peanuts_Yokai_Teste_v02.apk > SHA256.txt
+          )
+
+      - name: Publish APK to workflow artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: Peanuts-Yokai-Teste-v02
+          path: ${{ runner.temp }}/artifact/
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Publish diagnostic logs
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: Peanuts-Yokai-build-logs
+          path: |
+            ${{ runner.temp }}/peanuts-stage.log
+            ${{ runner.temp }}/peanuts-gradle.log
+            ${{ runner.temp }}/peanuts-stage/**/*.log
+          if-no-files-found: ignore
+          retention-days: 7
